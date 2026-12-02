@@ -162,6 +162,8 @@ typedef struct {
 	int anim_fade;      /* fade opacity 0 -> 1 while running */
 	int anim_pending_open; /* first resize of a fresh window animates */
 	int anim_tagin;     /* slide in from a monitor edge, value is the direction */
+	int anim_retarget;  /* started mid-flight: ease from the curve's steep
+	                     * midpoint instead of its slow start, see anim_ease_retarget() */
 	float inner_col[4], outer_col[4]; /* base border colors for alpha fades */
 } Client;
 
@@ -302,6 +304,7 @@ static void applybounds(Client *c, struct wlr_box *bbox);
 static void applyrules(Client *c);
 static void anim_curve_init(void);
 static float anim_ease(float x);
+static float anim_ease_retarget(float x);
 static void anim_finish(Client *c);
 static void anim_fadeout_close(Client *c);
 static void anim_fadeout_tag(Client *c, int dir);
@@ -2606,7 +2609,9 @@ requestmonstate(struct wl_listener *listener, void *data)
  * eased value as the geometry, so colour and movement arrive together
  * instead of drifting apart. Retargets shorten proportionally to
  * the remaining distance, which keeps chained moves at a steady
- * speed instead of restarting the full duration each time. */
+ * speed instead of restarting the full duration each time, and ease
+ * from the curve's midpoint rather than its slow start so the
+ * window does not visibly stall for an instant before resuming. */
 
 static uint32_t
 now_ms(void)
@@ -2659,6 +2664,26 @@ anim_ease(float x)
 	float span = anim_lut_x[hi] - anim_lut_x[lo];
 	float f = span > 0.0f ? (x - anim_lut_x[lo]) / span : 0.0f;
 	return anim_lut_y[lo] + (anim_lut_y[hi] - anim_lut_y[lo]) * f;
+}
+
+/* anim_target() always restarts a retargeted tween from the box
+ * currently on screen, so position never jumps. But most easing
+ * curves start out nearly flat, so restarting one at x=0 makes a
+ * window that was already moving look like it stalls for an instant
+ * before picking back up again - most visible when windows keep
+ * retargeting in quick succession, e.g. during a tiling reflow.
+ * Entering the curve from its midpoint instead starts in its
+ * steepest region, which keeps the handoff looking continuous. The
+ * result is rescaled so it still runs from 0 to 1 over the tween. */
+static float
+anim_ease_retarget(float x)
+{
+	float base = anim_ease(0.5f);
+	float span = 1.0f - base;
+
+	if (span <= 0.0f)
+		return anim_ease(x);
+	return (anim_ease(0.5f + x * 0.5f) - base) / span;
 }
 
 static void
@@ -2824,6 +2849,7 @@ anim_finish(Client *c)
 	}
 	c->anim_pending_open = 0;
 	c->anim_tagin = 0;
+	c->anim_retarget = 0;
 }
 
 static int
@@ -2844,7 +2870,7 @@ anim_target(Client *c)
 {
 	const CfgAnimations *a = &cfg.animations;
 	struct wlr_box from;
-	int dur, fade = 0;
+	int dur, fade = 0, retarget = 0;
 
 	if (c->anim_running && wlr_box_equal(&c->anim_to, &c->geom))
 		return; /* same destination already in flight */
@@ -2906,6 +2932,7 @@ anim_target(Client *c)
 		}
 		from = c->anim_last;
 		fade = fade || c->anim_fade;
+		retarget = 1;
 	}
 
 	/* A move (non-fade) animation must never inherit a half-faded
@@ -2920,6 +2947,7 @@ anim_target(Client *c)
 	c->anim_dur = (uint32_t)dur;
 	c->anim_t0 = now_ms();
 	c->anim_fade = fade;
+	c->anim_retarget = retarget;
 	c->anim_running = 1;
 	client_draw_box(c, &from);
 	anim_apply_clip(c, &from);
@@ -2944,7 +2972,7 @@ anim_step(Client *c, uint32_t now)
 		p = 1.0;
 	else
 		p = (double)(now - c->anim_t0) / c->anim_dur;
-	e = anim_ease(p);
+	e = c->anim_retarget ? anim_ease_retarget(p) : anim_ease(p);
 
 	b.x = c->anim_from.x + (int)llround((c->anim_to.x - c->anim_from.x) * e);
 	b.y = c->anim_from.y + (int)llround((c->anim_to.y - c->anim_from.y) * e);
