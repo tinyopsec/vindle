@@ -44,14 +44,13 @@ ipc_send_output_state(IpcOutput *ipc_out)
 	Monitor *m = ipc_out->mon;
 	struct wl_resource *res = ipc_out->resource;
 	Client *c;
-	uint32_t occ = 0, urg = 0, sel_tags = 0;
+	uint32_t urg = 0, sel_tags = 0;
 	int tag, focused;
 
-	/* Compute occupancy/urgency (same logic as printstatus, I think) */
+	/* Compute urgency (same logic as printstatus, I think) */
 	wl_list_for_each(c, &clients, link) {
 		if (c->mon != m)
 			continue;
-		occ |= c->tags;
 		if (c->isurgent)
 			urg |= c->tags;
 	}
@@ -72,8 +71,13 @@ ipc_send_output_state(IpcOutput *ipc_out)
 			state = ZDWL_IPC_OUTPUT_V2_TAG_STATE_ACTIVE;
 		if (urg & mask)
 			state = ZDWL_IPC_OUTPUT_V2_TAG_STATE_URGENT;
-		if (occ & mask)
-			clients_on_tag = 1; /* report ≥1, not exact count */
+		{
+			Client *cl;
+
+			wl_list_for_each(cl, &clients, link)
+				if (cl->mon == m && (cl->tags & mask))
+					clients_on_tag++;
+		}
 
 		focused = (sel_tags & mask) ? 1 : 0;
 		zdwl_ipc_output_v2_send_tag(res, tag, state, clients_on_tag, focused);
@@ -165,7 +169,7 @@ ipc_output_handle_set_client_tags(struct wl_client *client,
 	sel = focustop(m);
 	if (!sel) return;
 
-	newtags = (sel->tags & and_tags) ^ xor_tags;
+	newtags = ((sel->tags & and_tags) ^ xor_tags) & TAGMASK;
 	if (!newtags) return;
 	sel->tags = newtags;
 	focusclient(focustop(m), 1);
@@ -182,7 +186,8 @@ ipc_output_handle_set_layout(struct wl_client *client,
 	if (!m || idx >= LENGTH(layouts)) return;
 
 	m->lt[m->sellt] = &layouts[idx];
-	strncpy(m->ltsymbol, layouts[idx].symbol, LENGTH(m->ltsymbol));
+	strncpy(m->ltsymbol, layouts[idx].symbol, LENGTH(m->ltsymbol) - 1);
+	m->ltsymbol[LENGTH(m->ltsymbol) - 1] = '\0';
 	arrange(m);
 	printstatus();
 }
@@ -273,6 +278,19 @@ ipc_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id)
 	zdwl_ipc_manager_v2_send_tags(mgr->resource, TAGCOUNT);
 	for (uint32_t i = 0; i < LENGTH(layouts); i++)
 		zdwl_ipc_manager_v2_send_layout(mgr->resource, layouts[i].symbol);
+}
+
+/* Detach outputs from a dying monitor so handlers never deref it. */
+static void
+ipc_cleanupmon(Monitor *m)
+{
+	IpcManager *mgr;
+	IpcOutput *out;
+
+	wl_list_for_each(mgr, &ipc_managers, link)
+		wl_list_for_each(out, &mgr->outputs, link)
+			if (out->mon == m)
+				out->mon = NULL;
 }
 
 static void

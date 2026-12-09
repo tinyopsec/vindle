@@ -16,7 +16,7 @@ swindle (itself a fork of dwl) with a comfortable standard keymap,
 keyboard layouts out of the box, and a double border. Its goal is plain
 window and input management: one tiling layout (dwindle) plus floating,
 tags as a bitmask, predictable focus. It draws no bar, no widgets, no
-wallpaper, no animations. External programs cover the rest: foot or
+wallpaper. External programs cover the rest: foot or
 another terminal, fuzzel or another launcher, waybar or another bar,
 swaybg or another wallpaper tool.
 .P
@@ -29,7 +29,9 @@ overridden by
 The running compositor watches the active file with inotify and
 reloads it on save; input options (repeat rate, libinput settings,
 keyboard layout) still require a restart. Unknown keys produce a warning
-on standard error but do not stop the session.
+on standard error but do not stop the session. A config that loops while
+loading is rejected after five seconds instead of wedging the compositor,
+and a broken save keeps the previous config running.
 .P
 The companion tool
 .B smsg
@@ -127,7 +129,8 @@ Combine open and close with an opacity fade (default true).
 .B curve
 One shared cubic bezier curve as four numbers
 (x1, y1, x2, y2), CSS style (default 0.3 0.5 0.4 1.0, a gentle ease out).
-Reloads rebuild the curve on save.
+X values clamp to 0..1 and y values to -1..2; non-finite values are
+ignored. Reloads rebuild the curve on save.
 .SS input
 .TP
 .B repeat_rate , repeat_delay

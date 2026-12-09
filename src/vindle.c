@@ -601,7 +601,7 @@ applyrules(Client *c)
 		if ((!r->title[0] || strstr(title, r->title))
 				&& (!r->app_id[0] || strstr(appid, r->app_id))) {
 			c->isfloating = r->floating;
-			newtags |= r->tags;
+			newtags |= r->tags & TAGMASK;
 			i = 0;
 			wl_list_for_each(m, &mons, link) {
 				if (r->monitor == i++)
@@ -625,7 +625,8 @@ arrange(Monitor *m)
 	wlr_scene_node_set_enabled(&m->fullscreen_bg->node,
 			(c = focustop(m)) && c->isfullscreen);
 
-	strncpy(m->ltsymbol, m->lt[m->sellt]->symbol, LENGTH(m->ltsymbol));
+	strncpy(m->ltsymbol, m->lt[m->sellt]->symbol, LENGTH(m->ltsymbol) - 1);
+	m->ltsymbol[LENGTH(m->ltsymbol) - 1] = '\0';
 
 	/* We move all clients (except fullscreen and unmanaged) to LyrTile while
 	 * in floating layout to avoid "real" floating clients be always on top */
@@ -717,6 +718,17 @@ arrangelayers(Monitor *m)
 			return;
 		}
 	}
+	/* A layer that lost keyboard interactivity while staying mapped
+	 * must not keep exclusive focus pinned forever. */
+	for (i = 0; i < (int)LENGTH(m->layers); i++) {
+		wl_list_for_each(l, &m->layers[i], link) {
+			if ((LayerSurface *)exclusive_focus == l) {
+				exclusive_focus = NULL;
+				focusclient(focustop(m), 1);
+				return;
+			}
+		}
+	}
 }
 
 void
@@ -745,8 +757,14 @@ buttonpress(struct wl_listener *listener, void *data)
 
 	switch (event->state) {
 	case WL_POINTER_BUTTON_STATE_PRESSED:
-		cursor_mode = CurPressed;
-		selmon = xytomon(cursor->x, cursor->y);
+		if (cursor_mode == CurNormal)
+			cursor_mode = CurPressed;
+		{
+			Monitor *at = xytomon(cursor->x, cursor->y);
+
+			if (at)
+				selmon = at;
+		}
 		if (locked)
 			break;
 
@@ -768,7 +786,7 @@ buttonpress(struct wl_listener *listener, void *data)
 		break;
 	case WL_POINTER_BUTTON_STATE_RELEASED:
 		/* If you released any buttons, we exit interactive move/resize mode. */
-		if (!locked && cursor_mode != CurNormal && cursor_mode != CurPressed) {
+		if (!locked && grabc && cursor_mode != CurNormal && cursor_mode != CurPressed) {
 			wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
 			cursor_mode = CurNormal;
 			/* Drop the window off on its new monitor. xytomon may return
@@ -880,6 +898,7 @@ cleanupmon(struct wl_listener *listener, void *data)
 	wlr_scene_output_destroy(m->scene_output);
 
 	closemon(m);
+	ipc_cleanupmon(m);
 	ext_workspace_cleanupmon(m);
 	fadeouts_destroy_mon(m);
 	for (int i = 0; i < TAGCOUNT; i++) {
@@ -937,25 +956,30 @@ closemon(Monitor *m)
 	/* update selmon if needed and
 	 * move closed monitor's clients to the focused one */
 	Client *c;
-	int i = 0, nmons = wl_list_length(&mons);
+	int nmons = wl_list_length(&mons);
 	if (!nmons) {
 		selmon = NULL;
 	} else if (m == selmon) {
-		do /* don't switch to disabled mons */
-			selmon = wl_container_of(mons.next, selmon, link);
-		while (!selmon->wlr_output->enabled && i++ < nmons);
+		Monitor *cand;
 
-		if (!selmon->wlr_output->enabled)
-			selmon = NULL;
+		selmon = NULL;
+		wl_list_for_each(cand, &mons, link) {
+			if (cand->wlr_output->enabled) {
+				selmon = cand;
+				break;
+			}
+		}
 	}
 
 	wl_list_for_each(c, &clients, link) {
-		if (c->isfloating && c->geom.x > m->m.width)
+		if (c->mon == m && c->isfloating && c->geom.x > m->m.width)
 			resize(c, (struct wlr_box){.x = c->geom.x - m->w.width, .y = c->geom.y,
 					.width = c->geom.width, .height = c->geom.height}, 0);
 		if (c->mon == m)
 			setmon(c, selmon, c->tags);
 	}
+	/* A disabled output gets no frames, so its fadeouts never step. */
+	fadeouts_destroy_mon(m);
 	focusclient(focustop(selmon), 1);
 	printstatus();
 }
@@ -1161,7 +1185,7 @@ createlayersurface(struct wl_listener *listener, void *data)
 	l->mon = layer_surface->output->data;
 	l->scene_layer = wlr_scene_layer_surface_v1_create(scene_layer, layer_surface);
 	l->scene = l->scene_layer->tree;
-	l->popups = surface->data = wlr_scene_tree_create(layer_surface->current.layer
+	l->popups = surface->data = wlr_scene_tree_create(layer_surface->pending.layer
 			< ZWLR_LAYER_SHELL_V1_LAYER_TOP ? layers[LyrTop] : scene_layer);
 	l->scene->node.data = l->popups->node.data = l;
 
@@ -1213,6 +1237,18 @@ createmon(struct wl_listener *listener, void *data)
 	m->gaps = (cfg.appearance.gaps > 0) ? 1 : 0;
 	{
 		int ri;
+
+		/* Defaults first: an output no rule matches must still
+		 * get a layout instead of NULL layout pointers. */
+		m->m.x = m->m.y = -1;
+		m->mfact = 0.55f;
+		m->nmaster = 1;
+		m->lt[0] = &layouts[LENGTH(layouts) > 1 ? 1 : 0];
+		m->lt[1] = &layouts[LENGTH(layouts) > 1 && m->lt[0] != &layouts[1]];
+		strncpy(m->ltsymbol, m->lt[0]->symbol, LENGTH(m->ltsymbol) - 1);
+		m->ltsymbol[LENGTH(m->ltsymbol) - 1] = '\0';
+		wlr_output_state_set_scale(&state, 1.0);
+		wlr_output_state_set_transform(&state, WL_OUTPUT_TRANSFORM_NORMAL);
 		for (ri = 0; ri < cfg.nmonitors; ri++) {
 			const CfgMonitorRule *r = &cfg.monitors[ri];
 			if (!r->name[0] || strstr(wlr_output->name, r->name)) {
@@ -1235,7 +1271,8 @@ createmon(struct wl_listener *listener, void *data)
 					}
 				}
 				m->lt[1] = &layouts[LENGTH(layouts) > 1 && m->lt[0] != &layouts[1]];
-				strncpy(m->ltsymbol, m->lt[m->sellt]->symbol, LENGTH(m->ltsymbol));
+				strncpy(m->ltsymbol, m->lt[m->sellt]->symbol, LENGTH(m->ltsymbol) - 1);
+				m->ltsymbol[LENGTH(m->ltsymbol) - 1] = '\0';
 				wlr_output_state_set_scale(&state, r->scale);
 				wlr_output_state_set_transform(&state, r->transform);
 				break;
@@ -1561,6 +1598,15 @@ Monitor *
 dirtomon(enum wlr_direction dir)
 {
 	struct wlr_output *next;
+
+	if (!selmon) {
+		Monitor *cand;
+
+		wl_list_for_each(cand, &mons, link)
+			if (cand->wlr_output->enabled)
+				return cand;
+		return NULL;
+	}
 	if (!wlr_output_layout_get(output_layout, selmon->wlr_output))
 		return selmon;
 	if ((next = wlr_output_layout_adjacent_output(output_layout,
@@ -1588,8 +1634,16 @@ focusclient(Client *c, int lift)
 	if (c && lift)
 		wlr_scene_node_raise_to_top(&c->scene->node);
 
-	if (c && client_surface(c) == old)
+	if (c && client_surface(c) == old) {
+		/* Already focused, but selmon and the dwindle anchor may
+		 * be stale after a view change that kept this client. */
+		if (!client_is_unmanaged(c)) {
+			selmon = c->mon;
+			if (c->mon && !c->isfloating && !c->isfullscreen)
+				c->mon->dwindle_focus[current_tag_idx(c->mon)] = c;
+		}
 		return;
+	}
 
 	if ((old_client_type = toplevel_from_wlr_surface(old, &old_c, &old_l)) == XDGShell) {
 		struct wlr_xdg_popup *popup, *tmp;
@@ -1658,7 +1712,7 @@ focusmon(const Arg *arg)
 	if (nmons) {
 		do /* don't switch to disabled mons */
 			selmon = dirtomon(arg->i);
-		while (!selmon->wlr_output->enabled && i++ < nmons);
+		while (selmon && !selmon->wlr_output->enabled && i++ < nmons);
 	}
 	focusclient(focustop(selmon), 1);
 }
@@ -1689,7 +1743,7 @@ focusdir(const Arg *arg)
 	client_center(sel, &sx, &sy);
 
 	wl_list_for_each(c, &clients, link) {
-		if (c == sel || !VISIBLEON(c, selmon) || c->isfloating)
+		if (c == sel || !VISIBLEON(c, selmon) || c->isfloating || c->isfullscreen)
 			continue;
 
 		client_center(c, &cx, &cy);
@@ -1767,6 +1821,17 @@ handlesig(int signo)
 		while (waitpid(-1, NULL, WNOHANG) > 0);
 	else if (signo == SIGINT || signo == SIGTERM)
 		quit(NULL);
+}
+
+/* SIGINT/SIGTERM arrive through the event loop so termination is
+ * not restarted behind a blocking poll. */
+static int
+handlesig_term(int signo, void *data)
+{
+	(void)signo;
+	(void)data;
+	quit(NULL);
+	return 0;
 }
 
 
@@ -2078,6 +2143,12 @@ keyrepeat(void *data)
 {
 	KeyboardGroup *group = data;
 	int i;
+
+	/* Repeat must stop at the lock screen, not dispatch behind it. */
+	if (locked) {
+		wl_event_source_timer_update(group->key_repeat_source, 0);
+		return 0;
+	}
 	if (!group->nsyms || group->wlr_group->keyboard.repeat_info.rate <= 0)
 		return 0;
 
@@ -2525,7 +2596,8 @@ powermgrsetmode(struct wl_listener *listener, void *data)
 void
 quit(const Arg *arg)
 {
-	wl_display_terminate(dpy);
+	if (dpy)
+		wl_display_terminate(dpy);
 }
 
 void
@@ -2681,7 +2753,7 @@ anim_ease_retarget(float x)
 	float base = anim_ease(0.5f);
 	float span = 1.0f - base;
 
-	if (span <= 0.0f)
+	if (span < 0.1f)
 		return anim_ease(x);
 	return (anim_ease(0.5f + x * 0.5f) - base) / span;
 }
@@ -2983,9 +3055,11 @@ anim_step(Client *c, uint32_t now)
 	anim_apply_clip(c, &b);
 	if (c->anim_fade) {
 		/* eased alpha moves with the geometry instead of
-		 * racing it linearly */
-		client_set_tree_opacity(c, (float)e);
-		client_border_alpha(c, (float)e);
+		 * racing it linearly; opacity itself stays in range */
+		float op = e < 0.0 ? 0.0f : e > 1.0 ? 1.0f : (float)e;
+
+		client_set_tree_opacity(c, op);
+		client_border_alpha(c, op);
 	}
 
 	if (p >= 1.0) {
@@ -3115,7 +3189,7 @@ anim_fadeout_close(Client *c)
 	struct wlr_box to;
 	int fade, zoom = 0;
 
-	if (a->close_type == CFG_ANIM_NONE || !c->scene->node.enabled)
+	if (!c->mon || a->close_type == CFG_ANIM_NONE || !c->scene->node.enabled)
 		return; /* invisible windows close without a trace */
 
 	fade = a->fade_out || a->close_type == CFG_ANIM_FADE;
@@ -3286,10 +3360,10 @@ anim_tag_switch(Monitor *m, uint32_t oldtags, uint32_t newtags)
 	wl_list_for_each(c, &clients, link) {
 		if (c->mon != m || client_is_unmanaged(c))
 			continue;
-		if (c->tags & oldtags & ~newtags) {
+		if ((c->tags & oldtags) && !(c->tags & newtags)) {
 			if (c->scene->node.enabled)
 				anim_fadeout_tag(c, dir);
-		} else if (c->tags & newtags & ~oldtags) {
+		} else if ((c->tags & newtags) && !(c->tags & oldtags)) {
 			c->anim_tagin = dir;
 		}
 	}
@@ -3404,7 +3478,12 @@ run(char *startup_cmd)
 
 	/* At this point the outputs are initialized, choose initial selmon based on
 	 * cursor position, and set default cursor image */
-	selmon = xytomon(cursor->x, cursor->y);
+	{
+		Monitor *at_cursor = xytomon(cursor->x, cursor->y);
+
+		if (at_cursor)
+			selmon = at_cursor;
+	}
 
 	wlr_cursor_warp_closest(cursor, NULL, cursor->x, cursor->y);
 	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
@@ -3566,9 +3645,12 @@ on_config_reload(const Config *newcfg, void *ud)
 	if (!cfg.animations.enabled) {
 		/* finish anything in flight so nothing stays half faded */
 		wl_list_for_each(c, &clients, link) {
-			if (!c->anim_running)
-				continue;
+			int was_running = c->anim_running;
+
+			/* Pending flags clear even when nothing is in flight. */
 			anim_finish(c);
+			if (!was_running)
+				continue;
 			client_draw_box(c, &c->geom);
 			struct wlr_box clip;
 			client_get_clip(c, &clip);
@@ -3613,7 +3695,7 @@ resolve_cfg_path(char *userbuf, size_t userlen, char *etcbuf, size_t etclen)
 void
 setup(void)
 {
-	int drm_fd, i, sig[] = {SIGCHLD, SIGINT, SIGTERM, SIGPIPE};
+	int drm_fd, i, sig[] = {SIGCHLD, SIGPIPE};
 	struct sigaction sa = {.sa_flags = SA_RESTART, .sa_handler = handlesig};
 	sigemptyset(&sa.sa_mask);
 
@@ -3646,6 +3728,8 @@ setup(void)
 	 * clients from the Unix socket, managing Wayland globals, and so on and so forth */
 	dpy = wl_display_create();
 	event_loop = wl_display_get_event_loop(dpy);
+	wl_event_loop_add_signal(event_loop, SIGINT, handlesig_term, NULL);
+	wl_event_loop_add_signal(event_loop, SIGTERM, handlesig_term, NULL);
 	ipc_init();
 	workspaces_init();
 
@@ -3871,7 +3955,13 @@ setup(void)
 void
 spawn(const Arg *arg)
 {
-	pid_t pid = fork();
+	pid_t pid;
+
+	if (!arg->v || !((char **)arg->v)[0]) {
+		fprintf(stderr, "vindle: spawn with no command\n");
+		return;
+	}
+	pid = fork();
 	if (pid == 0) {
 		int fd, maxfd;
 		setsid();
@@ -3934,7 +4024,10 @@ tag(const Arg *arg)
 void
 tagmon(const Arg *arg)
 {
-	Client *sel = focustop(selmon);
+	Client *sel = dragtarget();
+
+	if (!sel)
+		sel = focustop(selmon);
 	if (sel)
 		setmon(sel, dirtomon(arg->i), 0);
 }
@@ -4009,6 +4102,20 @@ dwindle_first_leaf(DwindleNode *n)
 	return n;
 }
 
+static DwindleNode *
+dwindle_first_tiled_leaf(DwindleNode *n)
+{
+	DwindleNode *r;
+
+	if (!n)
+		return NULL;
+	if (!n->is_node)
+		return (n->client && !n->client->isfloating &&
+		        !n->client->isfullscreen) ? n : NULL;
+	r = dwindle_first_tiled_leaf(n->children[0]);
+	return r ? r : dwindle_first_tiled_leaf(n->children[1]);
+}
+
 /*
  * Recursively distribute geometry downward from node n
  * gap is inner gap pixels between the two halves
@@ -4074,6 +4181,8 @@ dwindle_insert(DwindleNode **root, Client *new_c, Client *focused, DwindleHint *
 
 	DwindleNode *opening_on = focused
 		? dwindle_find_leaf(*root, focused) : NULL;
+	if (!opening_on)
+		opening_on = dwindle_first_tiled_leaf(*root);
 	if (!opening_on)
 		opening_on = dwindle_first_leaf(*root);
 
@@ -4155,8 +4264,12 @@ dwindle_remove_client(Client *c)
 {
 	Monitor *m;
 	wl_list_for_each(m, &mons, link)
-		for (int i = 0; i < TAGCOUNT; i++)
+		for (int i = 0; i < TAGCOUNT; i++) {
+			/* A freed anchor must never compare equal later. */
+			if (m->dwindle_focus[i] == c)
+				m->dwindle_focus[i] = NULL;
 			dwindle_remove(&m->dwindle_root[i], c, NULL);
+		}
 }
 
 /* layout entry point */
@@ -4181,8 +4294,10 @@ dwindle(Monitor *m)
 
 	/* prune leaves whose clients are no longer tiled here */
 	{
-		DwindleNode *stack[512];
-		Client      *stale[512];
+		/* Tree nodes are bounded by twice the client count. */
+		int cap = 2 * (int)wl_list_length(&clients) + 2;
+		DwindleNode **stack = ecalloc((size_t)cap, sizeof(*stack));
+		Client      **stale = ecalloc((size_t)cap, sizeof(*stale));
 		int sp = 0, sc = 0;
 
 		if (*root)
@@ -4200,7 +4315,7 @@ dwindle(Monitor *m)
 						break;
 					}
 				};
-				if (!found && sc < 512)
+				if (!found)
 					stale[sc++] = nd->client;
 			} else {
 				if (nd->children[1]) stack[sp++] = nd->children[1];
@@ -4210,6 +4325,8 @@ dwindle(Monitor *m)
 
 		for (int i = 0; i < sc; i++)
 			dwindle_remove(root, stale[i], NULL);
+		free(stack);
+		free(stale);
 	}
 
 	/* insert any newly visible client, splitting the focused node.
@@ -4218,6 +4335,10 @@ dwindle(Monitor *m)
 	 * focustop() happens to return */
 
 	Client *focused = m->dwindle_focus[ti];
+
+	if (focused && (focused->isfullscreen || focused->isfloating ||
+	                !VISIBLEON(focused, m)))
+		focused = NULL;
 
 	wl_list_for_each(c, &clients, link) {
 		if (!VISIBLEON(c, m) || c->isfloating || c->isfullscreen)
@@ -4260,6 +4381,8 @@ togglefullscreen(const Arg *arg)
 void
 togglegaps(const Arg *arg)
 {
+	if (!selmon)
+		return;
 	selmon->gaps = !selmon->gaps;
 	arrange(selmon);
 }
@@ -4336,7 +4459,10 @@ void
 toggletag(const Arg *arg)
 {
 	uint32_t newtags;
-	Client *sel = focustop(selmon);
+	Client *sel = dragtarget();
+
+	if (!sel)
+		sel = focustop(selmon);
 	if (!sel || !(newtags = sel->tags ^ (arg->ui & TAGMASK)))
 		return;
 
@@ -4356,6 +4482,13 @@ toggleview(const Arg *arg)
 
 	oldtags = selmon->tagset[selmon->seltags];
 	selmon->tagset[selmon->seltags] = newtagset;
+	{
+		Client *drag = dragtarget();
+
+		/* Keep the dragged window on the new view, like view(). */
+		if (drag)
+			drag->tags = newtagset;
+	}
 	anim_tag_switch(selmon, oldtags, newtagset);
 	focusclient(focustop(selmon), 1);
 	arrange(selmon);
@@ -4531,7 +4664,7 @@ urgent(struct wl_listener *listener, void *data)
 	struct wlr_xdg_activation_v1_request_activate_event *event = data;
 	Client *c = NULL;
 	toplevel_from_wlr_surface(event->surface, &c, NULL);
-	if (!c || c == focustop(selmon))
+	if (!c || c == focustop(c->mon))
 		return;
 
 	c->isurgent = 1;
@@ -4722,7 +4855,7 @@ sethints(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, set_hints);
 	struct wlr_surface *surface = client_surface(c);
-	if (c == focustop(selmon) || !c->surface.xwayland->hints)
+	if (c == focustop(c->mon) || !c->surface.xwayland->hints)
 		return;
 
 	c->isurgent = xcb_icccm_wm_hints_get_urgency(c->surface.xwayland->hints);

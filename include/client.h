@@ -314,6 +314,10 @@ static inline void
 client_set_border_color(Client *c, const float inner[static 4], const float outer[static 4])
 {
     int i;
+
+    /* Unmanaged clients never got border rectangles. */
+    if (!c->inner_border[0])
+	return;
     for (i = 0; i < 4; i++) {
 	c->inner_col[i] = inner[i];
 	c->outer_col[i] = outer[i];

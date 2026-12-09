@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <limits.h>
 #include <errno.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,6 +41,7 @@ typedef struct {
 	int                  inotify_fd;
 	int                  watch_fd;
 	char                 path[1024];
+	char                 base[256];
 	config_reload_cb     cb;
 	void                *userdata;
 	struct wl_event_source *event_src;
@@ -49,8 +52,10 @@ typedef struct {
 static void
 lua_log_error(lua_State *L, const char *context)
 {
+	const char *msg = lua_tostring(L, -1);
+
 	fprintf(stderr, "vindle config [%s]: %s\n",
-	        context, lua_tostring(L, -1));
+	        context, msg ? msg : "(non-string Lua error)");
 	lua_pop(L, 1);
 }
 
@@ -64,7 +69,11 @@ lua_get_string(lua_State *L, const char *key, char *buf, size_t bufsz)
 	lua_getfield(L, -1, key);
 	bool ok = lua_isstring(L, -1);
 	if (ok && bufsz) {
-		strncpy(buf, lua_tostring(L, -1), bufsz - 1);
+		const char *src = lua_tostring(L, -1);
+
+		if (strlen(src) >= bufsz)
+			fprintf(stderr, "vindle config: value for '%s' too long, truncating\n", key);
+		strncpy(buf, src, bufsz - 1);
 		buf[bufsz - 1] = '\0';
 	}
 	lua_pop(L, 1);
@@ -122,7 +131,9 @@ lua_get_color(lua_State *L, const char *key, float out[4],
 	lua_pop(L, 1);
 }
 
-static uint32_t
+/* Returns -1 on unknown names so callers can skip the whole bind
+ * instead of installing it with the modifier silently dropped. */
+static int
 parse_modifier(const char *name)
 {
 	if (!strcmp(name, "shift")) return WLR_MODIFIER_SHIFT;
@@ -132,8 +143,16 @@ parse_modifier(const char *name)
 	if (!strcmp(name, "mod2"))  return WLR_MODIFIER_MOD2;
 	if (!strcmp(name, "mod3"))  return WLR_MODIFIER_MOD3;
 	if (!strcmp(name, "mod5"))  return WLR_MODIFIER_MOD5;
-	fprintf(stderr, "vindle config: unknown modifier '%s', ignoring\n", name);
-	return 0;
+	fprintf(stderr, "vindle config: unknown modifier '%s'\n", name);
+	return -1;
+}
+
+/* Pixel values far outside a screen only poison signed geometry
+ * downstream, so clamp at read time. */
+static unsigned int
+clamp_px(int v)
+{
+	return v < 0 ? 0 : v > 1024 ? 1024 : (unsigned int)v;
 }
 
 /* Warn about keys the parser does not read. Catches typos like
@@ -258,9 +277,9 @@ parse_appearance(lua_State *L, CfgAppearance *a)
 		return;
 	}
 
-	a->inner_border_px = (unsigned int)lua_get_int(L, "inner_border_px", 1);
-	a->outer_border_px = (unsigned int)lua_get_int(L, "outer_border_px", 1);
-	a->gaps       = (unsigned int)lua_get_int(L, "gaps",       10);
+	a->inner_border_px = clamp_px(lua_get_int(L, "inner_border_px", 1));
+	a->outer_border_px = clamp_px(lua_get_int(L, "outer_border_px", 1));
+	a->gaps       = clamp_px(lua_get_int(L, "gaps",       10));
 	a->smart_gaps = lua_get_bool(L, "smart_gaps", false);
 
 	lua_get_color(L, "root_color",          a->root_color,          0.133f,0.133f,0.133f,1.f);
@@ -298,7 +317,14 @@ parse_input(lua_State *L, CfgInput *inp)
 		inp->repeat_rate  = 50;
 		inp->repeat_delay = 150;
 		inp->tap_to_click = true;
+		inp->tap_and_drag = true;
+		inp->drag_lock    = true;
+		inp->disable_while_typing = true;
+		inp->scroll_method  = LIBINPUT_CONFIG_SCROLL_2FG;
+		inp->click_method   = LIBINPUT_CONFIG_CLICK_METHOD_BUTTON_AREAS;
+		inp->send_events_mode = LIBINPUT_CONFIG_SEND_EVENTS_ENABLED;
 		inp->accel_profile = LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE;
+		inp->tap_button_map = LIBINPUT_CONFIG_TAP_MAP_LRM;
 		inp->layout[0] = '\0';
 		inp->variant[0] = '\0';
 		inp->options[0] = '\0';
@@ -327,26 +353,31 @@ parse_input(lua_State *L, CfgInput *inp)
 
 	char scratch[CFG_MAX_STRLEN] = {0};
 
+	scratch[0] = '\0';
 	lua_get_string(L, "scroll_method", scratch, sizeof(scratch));
 	if      (!strcmp(scratch, "2fg"))    inp->scroll_method = LIBINPUT_CONFIG_SCROLL_2FG;
 	else if (!strcmp(scratch, "edge"))   inp->scroll_method = LIBINPUT_CONFIG_SCROLL_EDGE;
 	else if (!strcmp(scratch, "button")) inp->scroll_method = LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN;
 	else                                 inp->scroll_method = LIBINPUT_CONFIG_SCROLL_2FG;
 
+	scratch[0] = '\0';
 	lua_get_string(L, "accel_profile", scratch, sizeof(scratch));
 	if (!strcmp(scratch, "flat"))        inp->accel_profile = LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT;
 	else                                 inp->accel_profile = LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE;
 
+	scratch[0] = '\0';
 	lua_get_string(L, "click_method", scratch, sizeof(scratch));
 	if      (!strcmp(scratch, "clickfinger"))   inp->click_method = LIBINPUT_CONFIG_CLICK_METHOD_CLICKFINGER;
 	else if (!strcmp(scratch, "button_areas"))  inp->click_method = LIBINPUT_CONFIG_CLICK_METHOD_BUTTON_AREAS;
 	else                                        inp->click_method = LIBINPUT_CONFIG_CLICK_METHOD_BUTTON_AREAS;
 
+	scratch[0] = '\0';
 	lua_get_string(L, "send_events_mode", scratch, sizeof(scratch));
 	if      (!strcmp(scratch, "disabled"))             inp->send_events_mode = LIBINPUT_CONFIG_SEND_EVENTS_DISABLED;
 	else if (!strcmp(scratch, "disabled_on_external")) inp->send_events_mode = LIBINPUT_CONFIG_SEND_EVENTS_DISABLED_ON_EXTERNAL_MOUSE;
 	else                                               inp->send_events_mode = LIBINPUT_CONFIG_SEND_EVENTS_ENABLED;
 
+	scratch[0] = '\0';
 	lua_get_string(L, "tap_button_map", scratch, sizeof(scratch));
 	if (!strcmp(scratch, "lmr")) inp->tap_button_map = LIBINPUT_CONFIG_TAP_MAP_LMR;
 	else                         inp->tap_button_map = LIBINPUT_CONFIG_TAP_MAP_LRM;
@@ -383,6 +414,8 @@ parse_rules(lua_State *L, Config *cfg)
 
 		lua_pop(L, 1);
 	}
+	if (n > CFG_MAX_RULES)
+		fprintf(stderr, "vindle config: too many rules, keeping first %d\n", CFG_MAX_RULES);
 	lua_pop(L, 1);
 }
 
@@ -425,6 +458,13 @@ parse_monitors(lua_State *L, Config *cfg)
 		m->x       =        lua_get_int   (L, "x",       -1);
 		m->y       =        lua_get_int   (L, "y",       -1);
 		m->transform =      lua_get_int   (L, "transform", 0);
+		/* NaN slips past every downstream clamp comparison. */
+		if (!isfinite(m->mfact))
+			m->mfact = 0.55f;
+		if (!isfinite(m->scale) || m->scale <= 0.0f)
+			m->scale = 1.0f;
+		if (m->transform < 0 || m->transform > 7)
+			m->transform = 0;
 		lua_get_string(L, "layout", m->layout, sizeof(m->layout));
 		if (!m->layout[0]) strcpy(m->layout, "dwindle");
 		warn_unknown_keys(L, "monitors[]", monitor_keys,
@@ -432,6 +472,8 @@ parse_monitors(lua_State *L, Config *cfg)
 
 		lua_pop(L, 1);
 	}
+	if (n > CFG_MAX_MONITORS)
+		fprintf(stderr, "vindle config: too many monitors, keeping first %d\n", CFG_MAX_MONITORS);
 	lua_pop(L, 1);
 }
 
@@ -456,17 +498,31 @@ parse_keybinds(lua_State *L, Config *cfg)
 
 		/* mods: array of strings */
 		kb->mods = 0;
+		int badmods = 0;
 		lua_getfield(L, -1, "mods");
+		if (!lua_istable(L, -1))
+			badmods = 1;
 		if (lua_istable(L, -1)) {
 			int nm = (int)lua_rawlen(L, -1);
 			for (int m = 1; m <= nm; m++) {
 				lua_rawgeti(L, -1, m);
-				if (lua_isstring(L, -1))
-					kb->mods |= parse_modifier(lua_tostring(L, -1));
+				if (lua_isstring(L, -1)) {
+					int mod = parse_modifier(lua_tostring(L, -1));
+					if (mod < 0)
+						badmods = 1;
+					else
+						kb->mods |= (uint32_t)mod;
+				} else
+					badmods = 1;
 				lua_pop(L, 1);
 			}
 		}
 		lua_pop(L, 1);
+		if (badmods) {
+			fprintf(stderr, "vindle config: bad mods, skipping bind\n");
+			lua_pop(L, 1); /* keybind entry table */
+			continue;
+		}
 
 		/* key: string keysym name, e.g. "q", "Return", "XF86AudioMute" */
 		char keyname[CFG_MAX_STRLEN] = {0};
@@ -500,11 +556,18 @@ parse_keybinds(lua_State *L, Config *cfg)
 		}
 		lua_pop(L, 1); /* args */
 
+		if (!strcmp(kb->action, "spawn") && kb->nargs == 0) {
+			fprintf(stderr, "vindle config: spawn without command, skipping bind\n");
+			lua_pop(L, 1); /* keybind entry table */
+			continue;
+		}
 		warn_unknown_keys(L, "keybinds[]", bind_keys,
 		                  sizeof(bind_keys) / sizeof(bind_keys[0]));
 		cfg->nkeybinds++;
 		lua_pop(L, 1); /* keybind entry */
 	}
+	if (n > CFG_MAX_KEYBINDS)
+		fprintf(stderr, "vindle config: too many keybinds, keeping first %d\n", CFG_MAX_KEYBINDS);
 
 	lua_pop(L, 1); /* keybinds table */
 }
@@ -524,28 +587,52 @@ parse_buttons(lua_State *L, Config *cfg)
 		lua_rawgeti(L, -1, i);
 		if (!lua_istable(L, -1)) { lua_pop(L, 1); continue; }
 
-		CfgButton *b = &cfg->buttons[cfg->nbuttons++];
+		CfgButton *b = &cfg->buttons[cfg->nbuttons];
 		memset(b, 0, sizeof(*b));
 
 		b->mods = 0;
+		int badmods = 0;
 		lua_getfield(L, -1, "mods");
+		if (!lua_istable(L, -1))
+			badmods = 1;
 		if (lua_istable(L, -1)) {
 			int nm = (int)lua_rawlen(L, -1);
 			for (int m = 1; m <= nm; m++) {
 				lua_rawgeti(L, -1, m);
-				if (lua_isstring(L, -1))
-					b->mods |= parse_modifier(lua_tostring(L, -1));
+				if (lua_isstring(L, -1)) {
+					int mod = parse_modifier(lua_tostring(L, -1));
+					if (mod < 0)
+						badmods = 1;
+					else
+						b->mods |= (uint32_t)mod;
+				} else
+					badmods = 1;
 				lua_pop(L, 1);
 			}
 		}
 		lua_pop(L, 1);
+		if (badmods) {
+			fprintf(stderr, "vindle config: bad mods, skipping button\n");
+			lua_pop(L, 1); /* button entry table */
+			continue;
+		}
 
 		char btnname[CFG_MAX_STRLEN] = {0};
 		lua_get_string(L, "button", btnname, sizeof(btnname));
 		if      (!strcmp(btnname, "left"))   b->button = BTN_LEFT;
 		else if (!strcmp(btnname, "right"))  b->button = BTN_RIGHT;
 		else if (!strcmp(btnname, "middle")) b->button = BTN_MIDDLE;
-		else b->button = (uint32_t)atoi(btnname); 
+		else {
+			char *end = NULL;
+			long v = strtol(btnname, &end, 10);
+
+			if (end == btnname || *end != '\0' || v <= 0 || v > INT_MAX) {
+				fprintf(stderr, "vindle config: unknown button '%s', skipping button\n", btnname);
+				lua_pop(L, 1); /* button entry table */
+				continue;
+			}
+			b->button = (uint32_t)v;
+		}
 
 		lua_get_string(L, "action", b->action, sizeof(b->action));
 
@@ -567,10 +654,18 @@ parse_buttons(lua_State *L, Config *cfg)
 		}
 		lua_pop(L, 1); /* args */
 
+		if (!strcmp(b->action, "spawn") && b->nargs == 0) {
+			fprintf(stderr, "vindle config: spawn without command, skipping button\n");
+			lua_pop(L, 1); /* button entry table */
+			continue;
+		}
 		warn_unknown_keys(L, "buttons[]", button_keys,
 		                  sizeof(button_keys) / sizeof(button_keys[0]));
+		cfg->nbuttons++;
 		lua_pop(L, 1);
 	}
+	if (n > CFG_MAX_KEYBINDS)
+		fprintf(stderr, "vindle config: too many buttons, keeping first %d\n", CFG_MAX_KEYBINDS);
 	lua_pop(L, 1);
 }
 
@@ -591,6 +686,8 @@ parse_autostart(lua_State *L, Config *cfg)
 			lua_pop(L, 1);
 			continue;
 		}
+		if (strlen(lua_tostring(L, -1)) >= CFG_MAX_AUTOSTART_CMD)
+			fprintf(stderr, "vindle config: autostart command too long, truncating\n");
 		strncpy(cfg->autostart[cfg->nautostart].cmd,
 		        lua_tostring(L, -1),
 		        CFG_MAX_AUTOSTART_CMD - 1);
@@ -598,6 +695,8 @@ parse_autostart(lua_State *L, Config *cfg)
 		cfg->nautostart++;
 		lua_pop(L, 1);
 	}
+	if (n > CFG_MAX_AUTOSTART)
+		fprintf(stderr, "vindle config: too many autostart commands, keeping first %d\n", CFG_MAX_AUTOSTART);
 	lua_pop(L, 1);
 }
 
@@ -633,6 +732,18 @@ parse_animations(lua_State *L, CfgAnimations *a)
 	a->close_type     = parse_anim_type(L, "close_type", a->close_type);
 	a->fade_in        = lua_get_bool(L, "fade_in",  a->fade_in);
 	a->fade_out       = lua_get_bool(L, "fade_out", a->fade_out);
+	{
+		int *durs[] = { &a->duration_move, &a->duration_open,
+		                &a->duration_close, &a->duration_tag };
+		size_t di;
+
+		for (di = 0; di < sizeof(durs) / sizeof(durs[0]); di++) {
+			if (*durs[di] < 0)
+				*durs[di] = 0;
+			if (*durs[di] > 10000)
+				*durs[di] = 10000;
+		}
+	}
 
 	char scratch[CFG_MAX_STRLEN] = {0};
 	lua_get_string(L, "tag_slide", scratch, sizeof(scratch));
@@ -646,8 +757,18 @@ parse_animations(lua_State *L, CfgAnimations *a)
 			n = 4;
 		for (int i = 0; i < n; i++) {
 			lua_rawgeti(L, -1, i + 1);
-			if (lua_isnumber(L, -1))
-				a->curve[i] = (float)lua_tonumber(L, -1);
+			if (lua_isnumber(L, -1)) {
+				double v = lua_tonumber(L, -1);
+
+				/* Non-finite curve values poison every tween. */
+				if (isfinite(v)) {
+					if (i == 0 || i == 2)
+						v = v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v;
+					else
+						v = v < -1.0 ? -1.0 : v > 2.0 ? 2.0 : v;
+					a->curve[i] = (float)v;
+				}
+			}
 			lua_pop(L, 1);
 		}
 	}
@@ -674,35 +795,30 @@ config_get_path(char *buf, size_t bufsz)
 	return buf;
 }
 
-int
-config_load(const char *path, Config *cfg)
+/* A config that loops forever must not wedge the event loop,
+ * especially on reload where the fix cannot be reached. */
+static struct timespec load_deadline;
+
+static void
+load_hook(lua_State *L, lua_Debug *ar)
 {
-	memset(cfg, 0, sizeof(*cfg));
+	struct timespec now;
 
-	lua_State *L = luaL_newstate();
-	if (!L) {
-		fprintf(stderr, "vindle config: failed to create Lua state. "
-		        "Truly rock bottom.\n");
-		return -1;
-	}
-	luaL_openlibs(L);
+	(void)ar;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (now.tv_sec > load_deadline.tv_sec ||
+	    (now.tv_sec == load_deadline.tv_sec &&
+	     now.tv_nsec >= load_deadline.tv_nsec))
+		luaL_error(L, "config load timed out");
+}
 
-	/* Warn on unknown top-level keys (typos). Fires only for new keys,
-	 * stdlib is unaffected. Assignment still happens via rawset. */
-	lua_pushglobaltable(L);
-	lua_newtable(L);
-	lua_pushcfunction(L, toplevel_guard);
-	lua_setfield(L, -2, "__newindex");
-	lua_setmetatable(L, -2);
-	lua_pop(L, 1);
+/* Runs under pcall so a metamethod error during field reads fails
+ * the load instead of panicking through the compositor. */
+static int
+parse_all(lua_State *L)
+{
+	Config *cfg = lua_touserdata(L, 1);
 
-	if (luaL_dofile(L, path) != LUA_OK) {
-		lua_log_error(L, "load");
-		lua_close(L);
-		return -1;
-	}
-
-	/* Top-level booleans */
 	lua_getglobal(L, "sloppy_focus");
 	cfg->sloppyfocus = lua_isboolean(L, -1) ? lua_toboolean(L, -1) : true;
 	lua_pop(L, 1);
@@ -732,6 +848,48 @@ config_load(const char *path, Config *cfg)
 	parse_buttons   (L, cfg);
 	parse_autostart (L, cfg);
 	parse_animations(L, &cfg->animations);
+	return 0;
+}
+
+int
+config_load(const char *path, Config *cfg)
+{
+	memset(cfg, 0, sizeof(*cfg));
+
+	lua_State *L = luaL_newstate();
+	if (!L) {
+		fprintf(stderr, "vindle config: failed to create Lua state. "
+		        "Truly rock bottom.\n");
+		return -1;
+	}
+	luaL_openlibs(L);
+
+	/* Warn on unknown top-level keys (typos). Fires only for new keys,
+	 * stdlib is unaffected. Assignment still happens via rawset. */
+	lua_pushglobaltable(L);
+	lua_newtable(L);
+	lua_pushcfunction(L, toplevel_guard);
+	lua_setfield(L, -2, "__newindex");
+	lua_setmetatable(L, -2);
+	lua_pop(L, 1);
+
+	clock_gettime(CLOCK_MONOTONIC, &load_deadline);
+	load_deadline.tv_sec += 5;
+	lua_sethook(L, load_hook, LUA_MASKCOUNT, 10000);
+	if (luaL_dofile(L, path) != LUA_OK) {
+		lua_log_error(L, "load");
+		lua_close(L);
+		return -1;
+	}
+
+	lua_pushcfunction(L, parse_all);
+	lua_pushlightuserdata(L, cfg);
+	if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
+		lua_log_error(L, "load");
+		lua_close(L);
+		return -1;
+	}
+	lua_sethook(L, NULL, 0, 0);
 
 	lua_close(L);
 	return 0;
@@ -798,7 +956,11 @@ config_autostart_run(const Config *cfg)
 		 * daemon black magic. To say the least, it's good for the soul */
 		struct timespec deadline, now;
 		clock_gettime(CLOCK_MONOTONIC, &deadline);
-		deadline.tv_sec += 0.5;
+		deadline.tv_nsec += 500 * 1000 * 1000;
+		if (deadline.tv_nsec >= 1000000000) {
+			deadline.tv_nsec -= 1000000000;
+			deadline.tv_sec++;
+		}
 
 		int status;
 		int done = 0;
@@ -831,9 +993,8 @@ watch_dispatch(int fd, uint32_t mask, void *data)
 {
 	WatchState *ws = data;
 
-	/* Drain the inotify events. Reload only on real content changes;
-	 * control events (IN_IGNORED, overflow) must not retrigger,
-	 * or the watcher busy-loops on its own re-arm. */
+	/* The watch sits on the parent directory, filtered by basename,
+	 * so atomic rename-over saves and delete-recreate both reload. */
 	_Alignas(struct inotify_event) char buf[4096];
 	ssize_t len = read(fd, buf, sizeof(buf));
 	if (len <= 0) {
@@ -842,24 +1003,19 @@ watch_dispatch(int fd, uint32_t mask, void *data)
 		return 0;
 	}
 
-	int changed = 0, rearm = 0;
+	int changed = 0;
 	for (char *p = buf; p < buf + len; ) {
 		struct inotify_event *e = (struct inotify_event *)p;
-		if (e->mask & (IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE |
-		               IN_Q_OVERFLOW))
+
+		if (e->mask & IN_Q_OVERFLOW)
 			changed = 1;
-		if (e->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF))
-			rearm = 1;
+		else if (e->len && !strcmp(e->name, ws->base) &&
+		         (e->mask & (IN_CLOSE_WRITE | IN_MOVED_TO)))
+			changed = 1;
 		p += sizeof(*e) + e->len;
 	}
-	if (!changed) {
-		/* Watch died (editor delete-recreate) with no content event:
-		 * re-arm quietly so future saves are still seen. */
-		if (rearm)
-			ws->watch_fd = inotify_add_watch(ws->inotify_fd, ws->path,
-			                                  IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
+	if (!changed)
 		return 0;
-	}
 
 	/* Re-parse */ 
 	Config *fresh = calloc(1, sizeof(Config));
@@ -876,17 +1032,6 @@ watch_dispatch(int fd, uint32_t mask, void *data)
 
 	free(fresh);
 
-	/*
-	 * Some editors (vim, nano) delete-and-recreate files on save,
-	 * which removes our watch (which is a pain in the ass.
-	 * Hence, re-add it defensively. It's good for the soul).
-	 * No rm_watch first: it queues IN_IGNORED, which retriggers
-	 * this handler into a busy loop. add_watch on a live path
-	 * just updates the mask.
-	 */
-	ws->watch_fd = inotify_add_watch(ws->inotify_fd, ws->path,
-	                                  IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
-
 	return 0;
 }
 
@@ -897,6 +1042,12 @@ config_watch_start(struct wl_event_loop *loop, const char *path,
 	WatchState *ws = calloc(1, sizeof(*ws));
 	if (!ws) return NULL;
 
+	if (strlen(path) >= sizeof(ws->path)) {
+		fprintf(stderr, "vindle config: path too long to watch '%s'\n", path);
+		free(ws);
+		return NULL;
+	}
+
 	ws->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
 	if (ws->inotify_fd < 0) {
 		perror("vindle config: inotify_init1");
@@ -904,17 +1055,37 @@ config_watch_start(struct wl_event_loop *loop, const char *path,
 		return NULL;
 	}
 
-	ws->watch_fd = inotify_add_watch(ws->inotify_fd, path,
-	                                  IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
+	strncpy(ws->path, path, sizeof(ws->path) - 1);
+	ws->path[sizeof(ws->path) - 1] = '\0';
+	{
+		const char *slash = strrchr(path, '/');
+		char dir[1024];
+		const char *base;
+
+		if (slash && slash != path) {
+			size_t dirlen = (size_t)(slash - path);
+
+			memcpy(dir, path, dirlen);
+			dir[dirlen] = '\0';
+			base = slash + 1;
+		} else if (slash) {
+			snprintf(dir, sizeof(dir), "/");
+			base = slash + 1;
+		} else {
+			snprintf(dir, sizeof(dir), ".");
+			base = path;
+		}
+		strncpy(ws->base, base, sizeof(ws->base) - 1);
+		ws->base[sizeof(ws->base) - 1] = '\0';
+		ws->watch_fd = inotify_add_watch(ws->inotify_fd, dir,
+		                                  IN_CLOSE_WRITE | IN_MOVED_TO);
+	}
 	if (ws->watch_fd < 0) {
 		perror("vindle config: inotify_add_watch");
 		close(ws->inotify_fd);
 		free(ws);
 		return NULL;
 	}
-
-	strncpy(ws->path, path, sizeof(ws->path) - 1);
-	ws->path[sizeof(ws->path) - 1] = '\0';
 	ws->cb       = cb;
 	ws->userdata = userdata;
 

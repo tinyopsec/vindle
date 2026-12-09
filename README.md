@@ -9,8 +9,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/license-GPL--3.0-FFFFFF?style=flat&labelColor=222222&logo=opensourceinitiative&logoColor=FFFFFF" alt="license GPL-3.0">
   <img src="https://img.shields.io/badge/C11-CCCCCC?style=flat&label=lang&labelColor=222222&logo=c&logoColor=CCCCCC" alt="C11">
-  <img src="https://img.shields.io/badge/%7E7700%20lines-FFFFFF?style=flat&label=source&labelColor=222222&logo=files&logoColor=FFFFFF" alt="about 7700 lines of C, headers and Lua">
-  <img src="https://img.shields.io/badge/0.2-CCCCCC?style=flat&label=version&labelColor=222222&logo=tag&logoColor=CCCCCC" alt="version 0.1">
+  <img src="https://img.shields.io/badge/%7E9100%20lines-FFFFFF?style=flat&label=source&labelColor=222222&logo=files&logoColor=FFFFFF" alt="about 9100 lines of C, headers and Lua">
+  <img src="https://img.shields.io/badge/0.2-CCCCCC?style=flat&label=version&labelColor=222222&logo=tag&logoColor=CCCCCC" alt="version 0.2">
   &nbsp;
   <img src="https://img.shields.io/badge/Linux-FFFFFF?style=flat&labelColor=222222&logo=linux&logoColor=FFFFFF" alt="Linux">
   &nbsp;
@@ -67,7 +67,7 @@ vindle
 
 vindle manages windows and input on Wayland and nothing else. One tiling layout (dwindle) plus floating, 9 tags as a bitmask, predictable focus, a double border inherited from the swindle lineage and kept, optional fast animations. No bar, no widgets, no wallpaper, no themes. External programs cover the rest: foot, fuzzel, waybar, swaybg.
 
-It is written to be read. About 7700 lines of C, headers and Lua in total, the compositor itself about 3900. If you spare an evening you will know where everything lives.
+It is written to be read. About 9100 lines of C, headers and Lua in total, the main file `src/vindle.c` about 4900 of it. If you spare an evening you will know where everything lives.
 
 ---
 
@@ -184,8 +184,6 @@ vindle -s "waybar"
 `vindle -v` prints the version. `vindle -d` enables debug logging.
 
 ### Display Managers
-
-For display managers:
 
 ```ini
 # /usr/share/wayland-sessions/vindle.desktop

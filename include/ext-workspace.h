@@ -35,18 +35,17 @@ static int
 get_tag_status(uint32_t tag, Monitor *m)
 {
 	Client *c;
-	uint32_t mask = 1 << (tag - 1);
+	int occ = 0;
+	uint32_t mask = 1u << (tag - 1);
 
 	wl_list_for_each(c, &clients, link) {
-		if (c->mon != m)
-			continue;
-		if (!(c->tags & mask))
+		if (c->mon != m || !(c->tags & mask))
 			continue;
 		if (c->isurgent)
 			return 2;
-		return 1;
+		occ = 1;
 	}
-	return 0;
+	return occ;
 }
 
 static const char *
@@ -74,12 +73,19 @@ static void
 ext_workspace_create(uint32_t tag, Monitor *m)
 {
 	const char *name = tag_name(tag);
+	char id[128];
 
+	/* Ids must be unique across monitors, names are display only. */
+	snprintf(id, sizeof(id), "%s-%u", m->wlr_output->name, tag);
 	struct ext_workspace *ws = ecalloc(1, sizeof(*ws));
 	ws->tag = tag;
 	ws->m = m;
 	ws->handle = wlr_ext_workspace_handle_v1_create(
-			ext_workspace_manager, name, EXT_WORKSPACE_CAPS);
+			ext_workspace_manager, id, EXT_WORKSPACE_CAPS);
+	if (!ws->handle) {
+		free(ws);
+		return;
+	}
 	ws->handle->data = ws;
 
 	wlr_ext_workspace_handle_v1_set_group(ws->handle, m->ext_group);
@@ -97,6 +103,8 @@ ext_workspace_createmon(Monitor *m)
 
 	m->ext_group = wlr_ext_workspace_group_handle_v1_create(
 			ext_workspace_manager, 0);
+	if (!m->ext_group)
+		return;
 	wlr_ext_workspace_group_handle_v1_output_enter(
 			m->ext_group, m->wlr_output);
 
@@ -112,6 +120,8 @@ ext_workspace_cleanupmon(Monitor *m)
 		if (ws->m == m)
 			ext_workspace_destroy(ws);
 
+	if (!m->ext_group)
+		return;
 	wlr_ext_workspace_group_handle_v1_output_leave(
 			m->ext_group, m->wlr_output);
 	wlr_ext_workspace_group_handle_v1_destroy(m->ext_group);
@@ -162,7 +172,11 @@ handle_ext_commit(struct wl_listener *listener, void *data)
 			}
 			if (!ws)
 				break;
-			view(&(Arg){.ui = 1 << (ws->tag - 1)});
+			if (ws->m) {
+				selmon = ws->m;
+				focusclient(focustop(selmon), 1);
+			}
+			view(&(Arg){.ui = 1u << (ws->tag - 1)});
 			break;
 
 		case WLR_EXT_WORKSPACE_V1_REQUEST_DEACTIVATE:
@@ -176,7 +190,11 @@ handle_ext_commit(struct wl_listener *listener, void *data)
 			}
 			if (!ws)
 				break;
-			toggleview(&(Arg){.ui = 1 << (ws->tag - 1)});
+			if (ws->m) {
+				selmon = ws->m;
+				focusclient(focustop(selmon), 1);
+			}
+			toggleview(&(Arg){.ui = 1u << (ws->tag - 1)});
 			break;
 
 		default:
@@ -197,8 +215,10 @@ handle_ext_destroy(struct wl_listener *listener, void *data)
 static void
 workspaces_init(void)
 {
-	ext_workspace_manager = wlr_ext_workspace_manager_v1_create(dpy, 1);
 	wl_list_init(&ext_workspaces);
+	ext_workspace_manager = wlr_ext_workspace_manager_v1_create(dpy, 1);
+	if (!ext_workspace_manager)
+		return;
 
 	ext_commit_listener.notify = handle_ext_commit;
 	wl_signal_add(&ext_workspace_manager->events.commit,

@@ -57,7 +57,7 @@ dwl-ipc-unstable-v2-protocol.h:
 dwl-ipc-unstable-v2-protocol.c:
 	$(SCANNER) private-code protocols/dwl-ipc-unstable-v2.xml $@
 
-# smsg 
+# smsg
 smsg/dwl-ipc-unstable-v2-protocol.h:
 	$(SCANNER) client-header protocols/dwl-ipc-unstable-v2.xml $@
 

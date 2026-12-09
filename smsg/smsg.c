@@ -44,7 +44,8 @@ static char *focused_output;
 static uint32_t tagcount;
 static char *tagset;
 static char *layout_name;
-static size_t layoutcount, layout_idx;
+static size_t layoutcount;
+static size_t layout_idx = (size_t)-1;
 static char *client_tags;
 
 struct output {
@@ -52,7 +53,8 @@ struct output {
 	uint32_t name;
 };
 static size_t outputs_buflen = 4;
-static struct output *outputs;
+/* Slots are individually allocated so listener data stays stable. */
+static struct output **outputs;
 static size_t outputcount;
 
 static struct wl_display *display;
@@ -110,9 +112,10 @@ dwl_ipc_output_tag(void *data, struct zdwl_ipc_output_v2 *dwl_ipc_output,
 	uint32_t tag, uint32_t state, uint32_t clients, uint32_t focused)
 {
 	if (!tflag) return;
-	if (state != ZDWL_IPC_OUTPUT_V2_TAG_STATE_NONE) seltags |= 1<<tag;
-	if (state == ZDWL_IPC_OUTPUT_V2_TAG_STATE_ACTIVE) urg |= 1<<tag;
-	if (clients > 0) occ |= 1<<tag;
+	if (state == ZDWL_IPC_OUTPUT_V2_TAG_STATE_ACTIVE) seltags |= 1u<<tag;
+	if (state == ZDWL_IPC_OUTPUT_V2_TAG_STATE_URGENT) urg |= 1u<<tag;
+	if (focused) sel |= 1u<<tag;
+	if (clients > 0) occ |= 1u<<tag;
 	if (!(mode & GET)) return;
 	if (data) printf("%s ", (char *)data);
 	printf("tag %u %u %u %u\n", tag, state, clients, focused);
@@ -175,7 +178,8 @@ dwl_ipc_output_frame(void *data, struct zdwl_ipc_output_v2 *dwl_ipc_output)
 	if (mode & SET) {
 		if (data && !(output_name && strcmp(output_name, (char *)data) == 0)) return;
 		if (lflag) {
-			if (layout_idx == 0) {
+			if (layout_idx == (size_t)-1) {
+				layout_idx = 0;
 				for (char *c = layout_name; *c; c++) {
 					if (*c < '0' || *c > '9')
 						die("bad layout %s", layout_name);
@@ -197,21 +201,27 @@ dwl_ipc_output_frame(void *data, struct zdwl_ipc_output_v2 *dwl_ipc_output)
 				t++;
 			}
 
-			for (; *t && *t >= '0' && *t <= '9'; t++)
+			for (; *t && *t >= '0' && *t <= '9'; t++) {
 				i = *t-'0' + i*10;
+				if (i > 100000) die("bad tagset %s", tagset);
+			}
 
-			if (toggle && !*t) mask = 1<<i;
+			if (toggle && !*t) {
+				if (i >= tagcount) die("bad tagset %s", tagset);
+				mask = 1u<<i;
+			}
 
 			for (; *t; t++, i++) {
+				if (i >= tagcount) die("bad tagset %s", tagset);
 				switch (*t) {
 				case '-':
-					mask &= ~(1<<i);
+					mask &= ~(1u<<i);
 					break;
 				case '+':
-					mask |= 1<<i;
+					mask |= 1u<<i;
 					break;
 				case '^':
-					mask ^= 1<<i;
+					mask ^= 1u<<i;
 					break;
 				}
 			}
@@ -225,25 +235,29 @@ dwl_ipc_output_frame(void *data, struct zdwl_ipc_output_v2 *dwl_ipc_output)
 			char *t = client_tags;
 			uint32_t i = 0;
 
-			for (; *t && *t >= '0' && *t <= '9'; t++)
+			for (; *t && *t >= '0' && *t <= '9'; t++) {
 				i = *t-'0' + i*10;
+				if (i > 100000) die("bad client tagset %s", client_tags);
+			}
 
 			if (!*t) {
+				if (i >= tagcount) die("bad client tagset %s", client_tags);
 				and = 0;
-				xor = 1<<i;
+				xor = 1u<<i;
 			}
 
 			for (; *t; t++, i++) {
+				if (i >= tagcount) die("bad client tagset %s", client_tags);
 				switch (*t) {
 				case '-':
-					and &= ~(1<<i);
+					and &= ~(1u<<i);
 					break;
 				case '+':
-					and &= ~(1<<i);
-					xor |= 1<<i;
+					and &= ~(1u<<i);
+					xor |= 1u<<i;
 					break;
 				case '^':
-					xor |= 1<<i;
+					xor |= 1u<<i;
 					break;
 				}
 			}
@@ -281,8 +295,10 @@ static const struct zdwl_ipc_output_v2_listener dwl_ipc_output_listener = {
 static void
 wl_output_name(void *data, struct wl_output *output, const char *name)
 {
-	if (outputs) {
+	if (outputs && data) {
 		struct output *o = (struct output *)data;
+
+		free(o->output_name);
 		o->output_name = strdup(name);
 		printf("+ ");
 	}
@@ -340,14 +356,25 @@ global_add(void *data, struct wl_registry *wl_registry,
 		struct wl_output *o = wl_registry_bind(
 				wl_registry, name, &wl_output_interface,
 				WL_OUTPUT_NAME_SINCE_VERSION);
-		wl_output_add_listener(o, &output_listener, outputs ? &outputs[outputcount] : NULL);
-		if (!outputs) return;
-		if (outputcount >= outputs_buflen) {
-			outputs_buflen *= 2;
-			outputs = reallocarray(outputs, outputs_buflen, sizeof(struct output));
+		struct output *slot;
+
+		if (!outputs) {
+			wl_output_add_listener(o, &output_listener, NULL);
+			return;
 		}
-		outputs[outputcount].name = name;
-		outputcount++;
+		if (outputcount >= outputs_buflen) {
+			struct output **tmp;
+
+			outputs_buflen *= 2;
+			tmp = reallocarray(outputs, outputs_buflen, sizeof(*outputs));
+			if (!tmp) die("out of memory");
+			outputs = tmp;
+		}
+		slot = calloc(1, sizeof(*slot));
+		if (!slot) die("out of memory");
+		slot->name = name;
+		outputs[outputcount++] = slot;
+		wl_output_add_listener(o, &output_listener, slot);
 	} else if (strcmp(interface, zdwl_ipc_manager_v2_interface.name) == 0) {
 		dwl_ipc_manager = wl_registry_bind(wl_registry, name,
 			&zdwl_ipc_manager_v2_interface, version < 2 ? version : 2);
@@ -360,10 +387,12 @@ global_remove(void *data, struct wl_registry *wl_registry, uint32_t name)
 {
 	if (!outputs) return;
 	for (size_t i = 0; i < outputcount; i++) {
-		if (outputs[i].name == name) {
-			printf("- %s\n", outputs[i].output_name);
-			free(outputs[i].output_name);
+		if (outputs[i]->name == name) {
+			printf("- %s\n", outputs[i]->output_name ? outputs[i]->output_name : "");
+			free(outputs[i]->output_name);
+			free(outputs[i]);
 			outputs[i] = outputs[--outputcount];
+			i--;
 		}
 	}
 }
@@ -430,8 +459,10 @@ main(int argc, char *argv[])
 	case 'O':
 		Oflag = 1;
 		if (mode & SET) usage(1);
-		if (mode & WATCH)
-			outputs = malloc(outputs_buflen * sizeof(struct output));
+		if (mode & WATCH) {
+			outputs = calloc(outputs_buflen, sizeof(*outputs));
+			if (!outputs) die("out of memory");
+		}
 		else
 			mode = GET;
 		break;
@@ -517,6 +548,13 @@ main(int argc, char *argv[])
 		die("bad dwl-ipc protocol");
 
 	wl_display_roundtrip(display);
+
+	/* A successful SET exits from the frame handler. */
+	if (mode & SET) {
+		if (output_name && *output_name)
+			die("no such output %s", output_name);
+		die("no output for set operation");
+	}
 
 	if (Fflag && !(mode == WATCH) && focused_output)
 		printf("focusmon %s\n", focused_output);
