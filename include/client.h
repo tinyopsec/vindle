@@ -387,6 +387,10 @@ client_set_suspended(Client *c, int suspended)
 		return;
 #endif
 
+	/* wlroots schedules a configure even for unchanged values. */
+	if (c->suspended == suspended)
+		return;
+	c->suspended = suspended;
 	wlr_xdg_toplevel_set_suspended(c->surface.xdg->toplevel, suspended);
 }
 

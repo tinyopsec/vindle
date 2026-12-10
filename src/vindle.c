@@ -150,6 +150,7 @@ typedef struct {
 	unsigned int obw; /* outer border width */
 	uint32_t tags;
 	int isfloating, isurgent, isfullscreen;
+	int suspended; /* last visibility sent to the client, avoids repeat configures */
 	uint32_t resize; /* configure serial of a pending resize */
 
 	/* geometry animation state. c->geom stays the protocol truth and
@@ -164,6 +165,8 @@ typedef struct {
 	int anim_tagin;     /* slide in from a monitor edge, value is the direction */
 	int anim_retarget;  /* started mid-flight: ease from the curve's steep
 	                     * midpoint instead of its slow start, see anim_ease_retarget() */
+	float anim_opacity;   /* scene opacity now, 1 when idle */
+	float anim_fade_from; /* opacity at tween start, for retarget continuity */
 	float inner_col[4], outer_col[4]; /* base border colors for alpha fades */
 } Client;
 
@@ -553,8 +556,10 @@ typedef struct Fadeout {
 	uint32_t t0, dur;
 	int fade;  /* fade opacity to 0 */
 	int zoom;  /* scale parts instead of only moving */
-	FadePart parts[40];
+	float fade_from; /* buffer opacity at snapshot, 1 normally */
+	FadePart parts[128];
 	int nparts;
+	int ncopy; /* copied nodes total, guards the empty snapshot check */
 } Fadeout;
 
 static struct wl_list fadeouts;
@@ -2108,12 +2113,15 @@ keypress(struct wl_listener *listener, void *data)
 			wl_event_source_timer_update(group->key_repeat_source,
 					group->wlr_group->keyboard.repeat_info.delay);
 		} else if (!handled) {
+			/* Skip the disarm syscall when no repeat was armed. */
+			if (group->nsyms)
+				wl_event_source_timer_update(group->key_repeat_source, 0);
 			group->nsyms = 0;
-			wl_event_source_timer_update(group->key_repeat_source, 0);
 		}
 	} else {
+		if (group->nsyms)
+			wl_event_source_timer_update(group->key_repeat_source, 0);
 		group->nsyms = 0;
-		wl_event_source_timer_update(group->key_repeat_source, 0);
 	}
 
 	if (handled)
@@ -2611,24 +2619,26 @@ rendermon(struct wl_listener *listener, void *data)
 	struct timespec now;
 	int animating = 0, resizing = 0;
 
-	/* Step animations first so this frame already shows the new state. */
-	if (cfg.animations.enabled) {
-		uint32_t nowms = now_ms();
+	/* Step animations first so this frame already shows the new state,
+	 * and fold in the outstanding-resize test in the same pass. */
+	{
+		uint32_t nowms = cfg.animations.enabled ? now_ms() : 0;
+
 		wl_list_for_each(c, &clients, link) {
-			if (c->anim_running && c->mon == m)
+			if (cfg.animations.enabled && c->anim_running && c->mon == m)
 				animating |= anim_step(c, nowms);
+			if (!resizing && c->resize && !c->isfloating &&
+			    client_is_rendered_on_mon(c, m) && !client_is_stopped(c))
+				resizing = 1;
 		}
-		animating |= fadeouts_step(m, nowms);
+		if (cfg.animations.enabled)
+			animating |= fadeouts_step(m, nowms);
 	}
 
 	/* Render if no XDG clients have an outstanding resize and are visible on
 	 * this monitor. While animating (or dragging) frames keep flowing,
 	 * otherwise the output would stop presenting and the tween could
 	 * not tick. */
-	wl_list_for_each(c, &clients, link) {
-		if (c->resize && !c->isfloating && client_is_rendered_on_mon(c, m) && !client_is_stopped(c))
-			resizing = 1;
-	}
 	if (resizing && !animating && !grabc && !cfg.animations.enabled)
 		goto skip;
 
@@ -2918,6 +2928,7 @@ anim_finish(Client *c)
 		c->anim_fade = 0;
 		client_set_tree_opacity(c, 1.0f);
 		client_border_alpha(c, 1.0f);
+		c->anim_opacity = 1.0f;
 	}
 	c->anim_pending_open = 0;
 	c->anim_tagin = 0;
@@ -2943,6 +2954,7 @@ anim_target(Client *c)
 	const CfgAnimations *a = &cfg.animations;
 	struct wlr_box from;
 	int dur, fade = 0, retarget = 0;
+	float fade_from = 0.0f;
 
 	if (c->anim_running && wlr_box_equal(&c->anim_to, &c->geom))
 		return; /* same destination already in flight */
@@ -3004,6 +3016,8 @@ anim_target(Client *c)
 		}
 		from = c->anim_last;
 		fade = fade || c->anim_fade;
+		if (c->anim_fade)
+			fade_from = c->anim_opacity;
 		retarget = 1;
 	}
 
@@ -3013,19 +3027,24 @@ anim_target(Client *c)
 	if (!fade) {
 		client_set_tree_opacity(c, 1.0f);
 		client_border_alpha(c, 1.0f);
+		c->anim_opacity = 1.0f;
 	}
 	c->anim_from = from;
 	c->anim_to = c->geom;
 	c->anim_dur = (uint32_t)dur;
 	c->anim_t0 = now_ms();
 	c->anim_fade = fade;
+	c->anim_fade_from = fade_from;
 	c->anim_retarget = retarget;
 	c->anim_running = 1;
 	client_draw_box(c, &from);
 	anim_apply_clip(c, &from);
 	if (fade) {
-		client_set_tree_opacity(c, 0.0f);
-		client_border_alpha(c, 0.0f);
+		/* Resume from the opacity on screen after a retarget,
+		 * so a mid-fade window does not blink out and back in. */
+		client_set_tree_opacity(c, fade_from);
+		client_border_alpha(c, fade_from);
+		c->anim_opacity = fade_from;
 	}
 	anim_kick(c->mon);
 }
@@ -3050,6 +3069,10 @@ anim_step(Client *c, uint32_t now)
 	b.y = c->anim_from.y + (int)llround((c->anim_to.y - c->anim_from.y) * e);
 	b.width = c->anim_from.width + (int)llround((c->anim_to.width - c->anim_from.width) * e);
 	b.height = c->anim_from.height + (int)llround((c->anim_to.height - c->anim_from.height) * e);
+	if (b.width < 1)
+		b.width = 1;
+	if (b.height < 1)
+		b.height = 1;
 
 	client_draw_box(c, &b);
 	anim_apply_clip(c, &b);
@@ -3058,6 +3081,8 @@ anim_step(Client *c, uint32_t now)
 		 * racing it linearly; opacity itself stays in range */
 		float op = e < 0.0 ? 0.0f : e > 1.0 ? 1.0f : (float)e;
 
+		op = c->anim_fade_from + (1.0f - c->anim_fade_from) * op;
+		c->anim_opacity = op;
 		client_set_tree_opacity(c, op);
 		client_border_alpha(c, op);
 	}
@@ -3085,7 +3110,10 @@ snapshot_node(struct wlr_scene_node *node, struct wlr_scene_tree *dst, Fadeout *
 		struct wlr_scene_node *child;
 
 		wlr_scene_node_set_position(&copy->node, node->x, node->y);
-		if (f->nparts < (int)LENGTH(f->parts)) {
+		f->ncopy++;
+		/* Only zoom reads tree parts, so non-zoom snapshots skip
+		 * recording them and leave the cap room for border rects. */
+		if (f->zoom && f->nparts < (int)LENGTH(f->parts)) {
 			FadePart *p = &f->parts[f->nparts++];
 			p->node = &copy->node;
 			p->x = node->x;
@@ -3108,7 +3136,8 @@ snapshot_node(struct wlr_scene_node *node, struct wlr_scene_tree *dst, Fadeout *
 			wlr_scene_buffer_set_dest_size(copy, sb->dst_width, sb->dst_height);
 		if (!wlr_fbox_empty(&sb->src_box))
 			wlr_scene_buffer_set_source_box(copy, &sb->src_box);
-		if (f->nparts < (int)LENGTH(f->parts)) {
+		f->ncopy++;
+		if (f->zoom && f->nparts < (int)LENGTH(f->parts)) {
 			FadePart *p = &f->parts[f->nparts++];
 			p->node = &copy->node;
 			p->x = node->x;
@@ -3126,6 +3155,7 @@ snapshot_node(struct wlr_scene_node *node, struct wlr_scene_tree *dst, Fadeout *
 				wlr_scene_rect_create(dst, r->width, r->height, r->color);
 
 		wlr_scene_node_set_position(&copy->node, node->x, node->y);
+		f->ncopy++;
 		if (f->nparts < (int)LENGTH(f->parts)) {
 			FadePart *p = &f->parts[f->nparts++];
 			p->node = &copy->node;
@@ -3161,6 +3191,11 @@ anim_fadeout_create(Client *c, struct wlr_box to, int dur, int fade, int zoom)
 	f->dur = (uint32_t)dur;
 	f->fade = fade;
 	f->zoom = zoom;
+	f->fade_from = (c->anim_running && c->anim_fade) ? c->anim_opacity : 1.0f;
+	if (f->fade_from < 0.0f)
+		f->fade_from = 0.0f;
+	if (f->fade_from > 1.0f)
+		f->fade_from = 1.0f;
 	f->tree = wlr_scene_tree_create(c->scene->node.parent);
 
 	/* the xdg scene tree may already be disabled by the unmap; the
@@ -3172,7 +3207,7 @@ anim_fadeout_create(Client *c, struct wlr_box to, int dur, int fade, int zoom)
 			snapshot_node(child, f->tree, f);
 	wlr_scene_node_set_enabled(&c->scene_surface->node, surface_was_enabled);
 
-	if (f->nparts == 0) {
+	if (f->ncopy == 0) {
 		wlr_scene_node_destroy(&f->tree->node);
 		free(f);
 		return;
@@ -3248,7 +3283,15 @@ fadeout_set_look(Fadeout *f, const struct wlr_box *b, double p)
 		}
 	}
 	if (f->fade) {
-		o = 1.0f - (float)p;
+		float rel = 1.0f - (float)p;
+
+		if (rel < 0.0f)
+			rel = 0.0f;
+		if (rel > 1.0f)
+			rel = 1.0f;
+		/* Buffers restart from the captured opacity, rects stay
+		 * relative because their stored alpha already includes it. */
+		o = f->fade_from * rel;
 		wlr_scene_node_for_each_buffer(&f->tree->node,
 				scene_buffer_set_opacity_iter, &o);
 		for (i = 0; i < f->nparts; i++) {
@@ -3258,7 +3301,7 @@ fadeout_set_look(Fadeout *f, const struct wlr_box *b, double p)
 			if (p->node->type != WLR_SCENE_NODE_RECT)
 				continue;
 			memcpy(col, p->col, sizeof(col));
-			col[3] *= o;
+			col[3] *= rel;
 			wlr_scene_rect_set_color(wlr_scene_rect_from_node(p->node), col);
 		}
 	}
@@ -3280,12 +3323,18 @@ fadeouts_step(Monitor *m, uint32_t now)
 			p = 1.0;
 		else
 			p = (double)(now - f->t0) / f->dur;
-		e = anim_ease(p);
+		/* Play the curve backwards so close is open in reverse:
+		 * the snapshot leaves slowly, then accelerates away. */
+		e = 1.0 - anim_ease(1.0 - p);
 
 		b.x = f->from.x + (int)llround((f->to.x - f->from.x) * e);
 		b.y = f->from.y + (int)llround((f->to.y - f->from.y) * e);
 		b.width = f->from.width + (int)llround((f->to.width - f->from.width) * e);
 		b.height = f->from.height + (int)llround((f->to.height - f->from.height) * e);
+		if (b.width < 1)
+			b.width = 1;
+		if (b.height < 1)
+			b.height = 1;
 
 		/* geometry eased with the same value, so slide and
 		 * fade finish together */
@@ -3639,10 +3688,17 @@ on_config_reload(const Config *newcfg, void *ud)
 {
 	Monitor *m;
 	Client *c;
+	float old_curve[4];
+	int curve_changed;
 	(void)ud;
+	memcpy(old_curve, cfg.animations.curve, sizeof(old_curve));
 	cfg = *newcfg;
 	anim_curve_init();
-	if (!cfg.animations.enabled) {
+	/* In-flight tweens keep their stored timing, so a new curve
+	 * would teleport them: finish them like the disabled case. */
+	curve_changed = memcmp(old_curve, cfg.animations.curve,
+	                       sizeof(old_curve)) != 0;
+	if (!cfg.animations.enabled || curve_changed) {
 		/* finish anything in flight so nothing stays half faded */
 		wl_list_for_each(c, &clients, link) {
 			int was_running = c->anim_running;
@@ -4293,30 +4349,22 @@ dwindle(Monitor *m)
 	DwindleNode **root = &m->dwindle_root[ti];
 
 	/* prune leaves whose clients are no longer tiled here */
-	{
+	if (*root) {
 		/* Tree nodes are bounded by twice the client count. */
 		int cap = 2 * (int)wl_list_length(&clients) + 2;
 		DwindleNode **stack = ecalloc((size_t)cap, sizeof(*stack));
 		Client      **stale = ecalloc((size_t)cap, sizeof(*stale));
 		int sp = 0, sc = 0;
 
-		if (*root)
-			stack[sp++] = *root;
+		stack[sp++] = *root;
 
 		while (sp > 0) {
 			DwindleNode *nd = stack[--sp];
 			if (!nd->is_node) {
-				int found = 0;
-				wl_list_for_each(c, &clients, link) {
-					if (c == nd->client
-							&& VISIBLEON(c, m)
-							&& !c->isfloating) {
-						found = 1;
-						break;
-					}
-				};
-				if (!found)
-					stale[sc++] = nd->client;
+				Client *lc = nd->client;
+
+				if (!lc || !VISIBLEON(lc, m) || lc->isfloating)
+					stale[sc++] = lc;
 			} else {
 				if (nd->children[1]) stack[sp++] = nd->children[1];
 				if (nd->children[0]) stack[sp++] = nd->children[0];

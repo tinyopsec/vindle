@@ -40,11 +40,14 @@ void arrange(void *m);
 typedef struct {
 	int                  inotify_fd;
 	int                  watch_fd;
+	int                  watch_fd2;
 	char                 path[1024];
 	char                 base[256];
+	char                 base2[256];
 	config_reload_cb     cb;
 	void                *userdata;
 	struct wl_event_source *event_src;
+	struct wl_event_source *timer_src;
 } WatchState;
 
 /* Helpers */
@@ -988,39 +991,42 @@ config_autostart_run(const Config *cfg)
 
 /* inotify watcher */
 
+/* The watch sits on the parent directory, filtered by basename,
+ * so atomic rename-over saves and delete-recreate both reload. */
 static int
-watch_dispatch(int fd, uint32_t mask, void *data)
+watch_drain(WatchState *ws)
 {
-	WatchState *ws = data;
-
-	/* The watch sits on the parent directory, filtered by basename,
-	 * so atomic rename-over saves and delete-recreate both reload. */
 	_Alignas(struct inotify_event) char buf[4096];
-	ssize_t len = read(fd, buf, sizeof(buf));
+	ssize_t len = read(ws->inotify_fd, buf, sizeof(buf));
+	int changed = 0;
+
 	if (len <= 0) {
 		if (len < 0 && errno != EAGAIN)
 			perror("vindle config: inotify read");
 		return 0;
 	}
 
-	int changed = 0;
 	for (char *p = buf; p < buf + len; ) {
 		struct inotify_event *e = (struct inotify_event *)p;
+		int hit = e->len && (e->mask & (IN_CLOSE_WRITE | IN_MOVED_TO)) &&
+		          ((e->wd == ws->watch_fd && !strcmp(e->name, ws->base)) ||
+		           (ws->watch_fd2 >= 0 && e->wd == ws->watch_fd2 &&
+		            !strcmp(e->name, ws->base2)));
 
-		if (e->mask & IN_Q_OVERFLOW)
-			changed = 1;
-		else if (e->len && !strcmp(e->name, ws->base) &&
-		         (e->mask & (IN_CLOSE_WRITE | IN_MOVED_TO)))
+		if ((e->mask & IN_Q_OVERFLOW) || hit)
 			changed = 1;
 		p += sizeof(*e) + e->len;
 	}
-	if (!changed)
-		return 0;
+	return changed;
+}
 
-	/* Re-parse */ 
+static void
+watch_load(WatchState *ws)
+{
 	Config *fresh = calloc(1, sizeof(Config));
-	if (!fresh) return 0;
 
+	if (!fresh)
+		return;
 	if (config_load(ws->path, fresh) == 0) {
 		fprintf(stderr, "vindle config: reloaded '%s'\n", ws->path);
 		if (ws->cb)
@@ -1029,9 +1035,34 @@ watch_dispatch(int fd, uint32_t mask, void *data)
 		fprintf(stderr, "vindle config: reload failed, keeping old config. "
 		        "Story of my life.\n");
 	}
-
 	free(fresh);
+}
 
+/* Coalesce save storms: reload once shortly after the last write,
+ * so a slow parse is not repeated for every intermediate file. */
+static int
+watch_timer(void *data)
+{
+	WatchState *ws = data;
+
+	watch_drain(ws);
+	watch_load(ws);
+	return 0;
+}
+
+static int
+watch_dispatch(int fd, uint32_t mask, void *data)
+{
+	WatchState *ws = data;
+
+	(void)fd;
+	(void)mask;
+	if (!watch_drain(ws))
+		return 0;
+	if (ws->timer_src &&
+	    wl_event_source_timer_update(ws->timer_src, 50) == 0)
+		return 0;
+	watch_load(ws);
 	return 0;
 }
 
@@ -1057,6 +1088,7 @@ config_watch_start(struct wl_event_loop *loop, const char *path,
 
 	strncpy(ws->path, path, sizeof(ws->path) - 1);
 	ws->path[sizeof(ws->path) - 1] = '\0';
+	ws->watch_fd2 = -1;
 	{
 		const char *slash = strrchr(path, '/');
 		char dir[1024];
@@ -1079,6 +1111,36 @@ config_watch_start(struct wl_event_loop *loop, const char *path,
 		ws->base[sizeof(ws->base) - 1] = '\0';
 		ws->watch_fd = inotify_add_watch(ws->inotify_fd, dir,
 		                                  IN_CLOSE_WRITE | IN_MOVED_TO);
+		/* A symlinked config can be written in its target directory,
+		 * which the link directory watch never sees. */
+		{
+			char resolved[1024];
+
+			if (realpath(path, resolved)) {
+				const char *slash2 = strrchr(resolved, '/');
+				const char *base2 = slash2 ? slash2 + 1 : resolved;
+				char dir2[1024];
+				size_t dir2len;
+
+				if (slash2 && slash2 != resolved) {
+					dir2len = (size_t)(slash2 - resolved);
+					memcpy(dir2, resolved, dir2len);
+					dir2[dir2len] = '\0';
+				} else if (slash2) {
+					snprintf(dir2, sizeof(dir2), "/");
+				} else {
+					snprintf(dir2, sizeof(dir2), ".");
+				}
+				if (strcmp(dir2, dir) || strcmp(base2, base)) {
+					strncpy(ws->base2, base2, sizeof(ws->base2) - 1);
+					ws->base2[sizeof(ws->base2) - 1] = '\0';
+					ws->watch_fd2 = inotify_add_watch(ws->inotify_fd, dir2,
+					                                  IN_CLOSE_WRITE | IN_MOVED_TO);
+					if (ws->watch_fd2 < 0)
+						perror("vindle config: inotify_add_watch (resolved)");
+				}
+			}
+		}
 	}
 	if (ws->watch_fd < 0) {
 		perror("vindle config: inotify_add_watch");
@@ -1104,6 +1166,9 @@ config_watch_start(struct wl_event_loop *loop, const char *path,
 	}
 
 	ws->event_src = src;
+	ws->timer_src = wl_event_loop_add_timer(loop, watch_timer, ws);
+	if (!ws->timer_src)
+		fprintf(stderr, "vindle config: debounce timer unavailable, reloading immediately\n");
 	fprintf(stderr, "vindle config: watching '%s'\n", path);
 	/* WatchState owns the real wl_event_source (ws->event_src);
 	 * the cast keeps the public ABI as wl_event_source * without
@@ -1116,7 +1181,9 @@ config_watch_stop(struct wl_event_source *src)
 {
 	if (!src) return;
 	WatchState *ws = (WatchState *)src;
+	if (ws->timer_src)
+		wl_event_source_remove(ws->timer_src);
 	wl_event_source_remove(ws->event_src);
-	close(ws->inotify_fd); 
+	close(ws->inotify_fd);
 	free(ws);
 }
