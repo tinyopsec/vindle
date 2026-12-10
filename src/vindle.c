@@ -3323,9 +3323,7 @@ fadeouts_step(Monitor *m, uint32_t now)
 			p = 1.0;
 		else
 			p = (double)(now - f->t0) / f->dur;
-		/* Play the curve backwards so close is open in reverse:
-		 * the snapshot leaves slowly, then accelerates away. */
-		e = 1.0 - anim_ease(1.0 - p);
+		e = anim_ease(p);
 
 		b.x = f->from.x + (int)llround((f->to.x - f->from.x) * e);
 		b.y = f->from.y + (int)llround((f->to.y - f->from.y) * e);
