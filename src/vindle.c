@@ -619,6 +619,26 @@ applyrules(Client *c)
 	setmon(c, mon, newtags);
 }
 
+/* The backdrop sits above the tile layer: enabling it during a tag
+ * switch hides the leaving snapshot as it slides out. */
+static int
+mon_animating(Monitor *m)
+{
+	Client *c;
+	Fadeout *f;
+
+	if (!cfg.animations.enabled)
+		return 0;
+	wl_list_for_each(f, &fadeouts, link)
+		if (f->mon == m)
+			return 1;
+	wl_list_for_each(c, &clients, link)
+		if (c->mon == m && (c->anim_running ||
+				(c->anim_tagin && cfg.animations.duration_tag > 0)))
+			return 1;
+	return 0;
+}
+
 void
 arrange(Monitor *m)
 {
@@ -628,7 +648,7 @@ arrange(Monitor *m)
 		return;
 
 	wlr_scene_node_set_enabled(&m->fullscreen_bg->node,
-			(c = focustop(m)) && c->isfullscreen);
+			(c = focustop(m)) && c->isfullscreen && !mon_animating(m));
 
 	strncpy(m->ltsymbol, m->lt[m->sellt]->symbol, LENGTH(m->ltsymbol) - 1);
 	m->ltsymbol[LENGTH(m->ltsymbol) - 1] = '\0';
@@ -2623,6 +2643,7 @@ rendermon(struct wl_listener *listener, void *data)
 	 * and fold in the outstanding-resize test in the same pass. */
 	{
 		uint32_t nowms = cfg.animations.enabled ? now_ms() : 0;
+		int was_animating = mon_animating(m);
 
 		wl_list_for_each(c, &clients, link) {
 			if (cfg.animations.enabled && c->anim_running && c->mon == m)
@@ -2633,6 +2654,13 @@ rendermon(struct wl_listener *listener, void *data)
 		}
 		if (cfg.animations.enabled)
 			animating |= fadeouts_step(m, nowms);
+		/* Restore the backdrop suppressed during the animation. */
+		if (was_animating && !mon_animating(m)) {
+			Client *top = focustop(m);
+
+			wlr_scene_node_set_enabled(&m->fullscreen_bg->node,
+					top && top->isfullscreen);
+		}
 	}
 
 	/* Render if no XDG clients have an outstanding resize and are visible on
